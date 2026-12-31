@@ -2,7 +2,7 @@ mod support;
 
 use hmac::{Hmac, KeyInit, Mac};
 use nsupdate::{
-    AuthError, NsUpdateClient, NsUpdateError, TsigKey, UpdateMessageBuilder, UpdateResponse,
+    AuthError, NsUpdateClient, NsUpdateError, Rtype, TsigKey, UpdateMessageBuilder, UpdateResponse,
 };
 use sha2::Sha256;
 use std::io::ErrorKind;
@@ -62,7 +62,7 @@ async fn exchange(
     .with_timeout((tamper != "none" && !follow_up).then_some(Duration::from_millis(100)))
     .unwrap();
     let request = UpdateMessageBuilder::new("example.test")
-        .delete_record("host.example.test", 1)
+        .delete_record("host.example.test", Rtype::A)
         .build()
         .unwrap();
     let (response, ()) = timeout(Duration::from_secs(5), async {

@@ -9,11 +9,20 @@ use internal::{auth, decoder, encoder, transport};
 use std::time::Duration;
 use tokio::time::{Instant, timeout};
 
-pub use builder::UpdateMessageBuilder;
+pub use builder::{IntoDnsName, UpdateMessageBuilder};
+pub use domain::base::{HeaderSection as DnsHeader, Rtype, Serial, Ttl, iana::Class};
+pub use domain::rdata;
+pub use internal::decoder::parse_header;
+/// Absolute DNS name in uncompressed wire form.
+pub type DnsName = domain::base::Name<Vec<u8>>;
+/// Owned zone record data, shared with other domain-based clients.
+pub type RData = rdata::ZoneRecordData<Vec<u8>, DnsName>;
+/// An owned resource record with typed zone data.
+pub type DnsRecord = domain::base::Record<DnsName, RData>;
+/// UPDATE zone question (SOA, class IN for outgoing messages).
+pub type ZoneSection = domain::base::Question<DnsName>;
 pub use error::{AuthError, EncodeError, NsUpdateError, ParseError};
-pub use internal::protocol::{
-    DnsHeader, DnsRecord, DnsUpdateMessage, RData, UpdateResponse, ZoneSection,
-};
+pub use internal::protocol::{DnsUpdateMessage, UpdateRecord, UpdateResponse, parse_name};
 pub use internal::transport::Transport;
 pub use tsig::TsigKey;
 

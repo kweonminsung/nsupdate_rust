@@ -1,7 +1,8 @@
 mod support;
 
+use nsupdate::rdata::Txt;
 use nsupdate::{
-    DnsUpdateMessage, EncodeError, NsUpdateClient, NsUpdateError, RData, Transport, TsigKey,
+    DnsUpdateMessage, EncodeError, NsUpdateClient, NsUpdateError, Rtype, Transport, TsigKey,
     UpdateMessageBuilder,
 };
 use std::time::Duration;
@@ -16,7 +17,7 @@ fn client(address: &str, algorithm: Option<&str>) -> NsUpdateClient {
 
 fn request() -> DnsUpdateMessage {
     UpdateMessageBuilder::new("example.test")
-        .delete_record("host.example.test", 1)
+        .delete_record("host.example.test", Rtype::A)
         .build()
         .unwrap()
 }
@@ -129,8 +130,16 @@ async fn test_tcp_supports_both_address_families_and_all_tsig_algorithms() {
 #[tokio::test]
 async fn test_auto_uses_tcp_when_tsig_pushes_the_request_over_512_bytes() {
     let request = UpdateMessageBuilder::new("example.test")
-        .add_record("host.example.test", 300, RData::TXT("x".repeat(255)))
-        .add_record("host.example.test", 300, RData::TXT("y".repeat(100)))
+        .add_record(
+            "host.example.test",
+            300,
+            Txt::build_from_slice(&[b'x'; 255]).unwrap(),
+        )
+        .add_record(
+            "host.example.test",
+            300,
+            Txt::build_from_slice(&[b'y'; 100]).unwrap(),
+        )
         .build()
         .unwrap();
     assert!(request.to_bytes().unwrap().len() <= 512);
@@ -142,10 +151,10 @@ async fn test_auto_uses_tcp_when_tsig_pushes_the_request_over_512_bytes() {
 async fn test_auto_sends_the_full_65535_byte_unsigned_request_over_tcp() {
     let mut builder = UpdateMessageBuilder::new(".");
     for _ in 0..245 {
-        builder = builder.add_record(".", 0, RData::TXT("x".repeat(255)));
+        builder = builder.add_record(".", 0, Txt::build_from_slice(&[b'x'; 255]).unwrap());
     }
     let request = builder
-        .add_record(".", 0, RData::TXT("x".repeat(91)))
+        .add_record(".", 0, Txt::build_from_slice(&[b'x'; 91]).unwrap())
         .build()
         .unwrap();
     assert_eq!(
@@ -157,8 +166,16 @@ async fn test_auto_sends_the_full_65535_byte_unsigned_request_over_tcp() {
 #[tokio::test]
 async fn test_udp_rejects_oversized_requests_before_address_resolution() {
     let request = UpdateMessageBuilder::new("example.test")
-        .add_record("host.example.test", 300, RData::TXT("x".repeat(255)))
-        .add_record("host.example.test", 300, RData::TXT("y".repeat(255)))
+        .add_record(
+            "host.example.test",
+            300,
+            Txt::build_from_slice(&[b'x'; 255]).unwrap(),
+        )
+        .add_record(
+            "host.example.test",
+            300,
+            Txt::build_from_slice(&[b'y'; 255]).unwrap(),
+        )
         .build()
         .unwrap();
     for algorithm in [None, Some("sha256")] {

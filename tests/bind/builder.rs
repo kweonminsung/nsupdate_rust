@@ -1,5 +1,6 @@
 use super::{client, query_a};
-use nsupdate::{RData, Transport, UpdateMessageBuilder};
+use nsupdate::rdata::Txt;
+use nsupdate::{RData, Rtype, Transport, UpdateMessageBuilder};
 use std::net::Ipv4Addr;
 
 #[tokio::test]
@@ -10,9 +11,9 @@ async fn test_name_and_rrset_presence_prerequisites() {
         let name = format!("presence-{transport:?}.example.test");
         let absent = format!("absent-{transport:?}.example.test");
         let initial = UpdateMessageBuilder::new("example.test")
-            .delete_record(&name, 255)
-            .delete_record(&absent, 255)
-            .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123)))
+            .delete_record(&name, Rtype::ANY)
+            .delete_record(&absent, Rtype::ANY)
+            .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123).into()))
             .build()
             .unwrap();
         assert!(client.send(&initial).await.unwrap().is_success());
@@ -35,19 +36,19 @@ async fn test_name_and_rrset_presence_prerequisites() {
                 6,
             ),
             (
-                UpdateMessageBuilder::new("example.test").require_rrset_exists(&name, 1),
+                UpdateMessageBuilder::new("example.test").require_rrset_exists(&name, Rtype::A),
                 0,
             ),
             (
-                UpdateMessageBuilder::new("example.test").require_rrset_exists(&name, 28),
+                UpdateMessageBuilder::new("example.test").require_rrset_exists(&name, Rtype::AAAA),
                 8,
             ),
             (
-                UpdateMessageBuilder::new("example.test").require_rrset_absent(&name, 28),
+                UpdateMessageBuilder::new("example.test").require_rrset_absent(&name, Rtype::AAAA),
                 0,
             ),
             (
-                UpdateMessageBuilder::new("example.test").require_rrset_absent(&name, 1),
+                UpdateMessageBuilder::new("example.test").require_rrset_absent(&name, Rtype::A),
                 7,
             ),
         ] {
@@ -56,7 +57,7 @@ async fn test_name_and_rrset_presence_prerequisites() {
             assert!(response.is_authenticated());
         }
         let cleanup = UpdateMessageBuilder::new("example.test")
-            .delete_record(&name, 255)
+            .delete_record(&name, Rtype::ANY)
             .build()
             .unwrap();
         assert!(client.send(&cleanup).await.unwrap().is_success());
@@ -70,17 +71,17 @@ async fn test_rrset_equality_is_exact_and_value_deletion_preserves_other_values(
         let client = client("sha256", transport);
         let name = format!("values-{transport:?}.example.test");
         let initial = UpdateMessageBuilder::new("example.test")
-            .delete_record(&name, 255)
-            .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123)))
-            .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 124)))
-            .add_record(&name, 300, RData::TXT("marker".into()))
+            .delete_record(&name, Rtype::ANY)
+            .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123).into()))
+            .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 124).into()))
+            .add_record(&name, 300, Txt::build_from_slice(b"marker").unwrap())
             .build()
             .unwrap();
         assert!(client.send(&initial).await.unwrap().is_success());
 
         let subset = UpdateMessageBuilder::new("example.test")
-            .require_rrset_equals(&name, [RData::A(Ipv4Addr::new(192, 0, 2, 123))])
-            .delete_record(&name, 1)
+            .require_rrset_equals(&name, [RData::A(Ipv4Addr::new(192, 0, 2, 123).into())])
+            .delete_record(&name, Rtype::A)
             .build()
             .unwrap();
         let response = client.send(&subset).await.unwrap();
@@ -92,11 +93,11 @@ async fn test_rrset_equality_is_exact_and_value_deletion_preserves_other_values(
             .require_rrset_equals(
                 &name,
                 [
-                    RData::A(Ipv4Addr::new(192, 0, 2, 124)),
-                    RData::A(Ipv4Addr::new(192, 0, 2, 123)),
+                    RData::A(Ipv4Addr::new(192, 0, 2, 124).into()),
+                    RData::A(Ipv4Addr::new(192, 0, 2, 123).into()),
                 ],
             )
-            .delete_record_value(&name, RData::A(Ipv4Addr::new(192, 0, 2, 123)))
+            .delete_record_value(&name, RData::A(Ipv4Addr::new(192, 0, 2, 123).into()))
             .build()
             .unwrap();
         let response = client.send(&matching).await.unwrap();
@@ -105,15 +106,15 @@ async fn test_rrset_equality_is_exact_and_value_deletion_preserves_other_values(
         assert_eq!(query_a(&name).await, (1, false));
 
         let remove_last = UpdateMessageBuilder::new("example.test")
-            .require_rrset_equals(&name, [RData::A(Ipv4Addr::new(192, 0, 2, 124))])
-            .delete_record_value(&name, RData::A(Ipv4Addr::new(192, 0, 2, 124)))
+            .require_rrset_equals(&name, [RData::A(Ipv4Addr::new(192, 0, 2, 124).into())])
+            .delete_record_value(&name, RData::A(Ipv4Addr::new(192, 0, 2, 124).into()))
             .build()
             .unwrap();
         assert!(client.send(&remove_last).await.unwrap().is_success());
         assert_eq!(query_a(&name).await, (0, false));
 
         let cleanup = UpdateMessageBuilder::new("example.test")
-            .delete_record(&name, 255)
+            .delete_record(&name, Rtype::ANY)
             .build()
             .unwrap();
         assert!(client.send(&cleanup).await.unwrap().is_success());

@@ -1,6 +1,6 @@
 use nsupdate::{
-    DnsHeader, DnsUpdateMessage, EncodeError, NsUpdateClient, NsUpdateError, ParseError, RData,
-    TsigKey, UpdateMessageBuilder, UpdateResponse,
+    DnsUpdateMessage, EncodeError, NsUpdateClient, NsUpdateError, ParseError, RData, TsigKey,
+    UpdateMessageBuilder, UpdateResponse,
 };
 use std::error::Error;
 use std::future::Future;
@@ -47,7 +47,7 @@ fn test_client_accepts_the_public_builder_output() {
         .add_record(
             "host.example.test",
             300,
-            RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
         )
         .build()
         .unwrap();
@@ -64,7 +64,7 @@ fn test_client_accepts_the_public_builder_output() {
 
 #[test]
 fn test_parse_errors_are_public_and_preserve_their_source() {
-    let error = DnsHeader::from_bytes(&[]).unwrap_err();
+    let error = nsupdate::parse_header(&[]).unwrap_err();
     assert!(matches!(error, ParseError::Incomplete));
     let error = NsUpdateError::from(error);
     assert!(matches!(
@@ -87,10 +87,19 @@ fn test_rejects_invalid_tsig_key_names() {
 #[tokio::test]
 async fn test_send_validates_mutated_request_before_network_io() {
     let mut message = UpdateMessageBuilder::new("example.test")
-        .add_record("host.example.test", 300, RData::A(Ipv4Addr::LOCALHOST))
+        .add_record(
+            "host.example.test",
+            300,
+            RData::A(Ipv4Addr::LOCALHOST.into()),
+        )
         .build()
         .unwrap();
-    message.updates[0].name = "outside.test".into();
+    message.updates[0] = nsupdate::UpdateRecord::Value(nsupdate::DnsRecord::new(
+        nsupdate::parse_name("outside.test").unwrap(),
+        nsupdate::Class::IN,
+        nsupdate::Ttl::from_secs(1),
+        RData::A(Ipv4Addr::LOCALHOST.into()),
+    ));
     for key in [
         None,
         Some(TsigKey::new("sha256", "test-key.", "dGVzdA==").unwrap()),

@@ -9,7 +9,7 @@ Requires Rust 1.88 or later and a Tokio runtime.
 
 ```toml
 [dependencies]
-nsupdate = "0.1"
+nsupdate = "0.2"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
 
@@ -20,8 +20,8 @@ For your own server, replace the address, zone, key name, and base64-encoded
 shared secret with values from your BIND configuration.
 
 ```no_run
-use nsupdate::{NsUpdateClient, RData, TsigKey, UpdateMessageBuilder};
-use std::{error::Error, net::Ipv4Addr, time::Duration};
+use nsupdate::{NsUpdateClient, TsigKey, UpdateMessageBuilder, rdata::A};
+use std::{error::Error, time::Duration};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -31,7 +31,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .with_timeout(Duration::from_secs(5))?;
 
     let message = UpdateMessageBuilder::new("example.test")
-        .add_record("host.example.test", 300, RData::A(Ipv4Addr::new(192, 0, 2, 123)))
+        .add_record("host.example.test", 300, "192.0.2.123".parse::<A>()?)
         .build()?;
     let response = client.send(&message).await?;
     if !response.is_success() {
@@ -63,20 +63,17 @@ checked against the zone before any updates in the message are applied.
 | Method | Operation |
 |---|---|
 | `add_record(name, ttl, rdata)` | Add a record, inferring its type from `RData` |
-| `delete_record(name, rtype)` | Delete an RRset; type `255` deletes all RRsets at the name |
+| `delete_record(name, rtype)` | Delete an RRset; `Rtype::ANY` deletes all RRsets at the name |
 | `delete_record_value(name, rdata)` | Delete only the matching value |
 | `require_name_exists(name)` / `require_name_absent(name)` | Require records to exist / not exist at the name |
 | `require_rrset_exists(name, rtype)` / `require_rrset_absent(name, rtype)` | Require an RRset to exist / not exist |
 | `require_rrset_equals(name, values)` | Require the entire RRset to match the supplied values, ignoring order and TTL |
 
-Record type numbers include A (`1`), TXT (`16`), and AAAA (`28`). RRset presence
-methods require a concrete type; use the name methods for an ANY-type condition.
-`require_rrset_equals` takes a nonempty iterator of `RData` values of one type.
-Repeated calls for the same name and type combine their values.
-
-Supported RDATA types are A, AAAA, CNAME, MX, NS, PTR, SOA, SRV, and TXT.
-TXT currently contains one UTF-8 string of at most 255 bytes; multiple strings
-in one TXT record and arbitrary raw RDATA are not supported.
+Use `Rtype::A`, `Rtype::TXT`, or `Rtype::AAAA` for common types. Pass
+`Rtype::from_int(code)` to address an RRset by its numeric code. Presence checks
+require a concrete type. Use the name methods for an ANY-type condition.
+`require_rrset_equals` accepts a nonempty iterator of `RData` values of one type.
+Repeated calls for the same owner and type combine their values.
 
 Updates use class IN and one explicitly specified zone. Names are absolute,
 with an optional trailing dot. Use ASCII names, DNS `\X` / `\DDD` escapes,
@@ -95,7 +92,7 @@ Pass `None` for unsigned updates. The server must allow them for the zone.
 This example uses TCP to delete an A RRset from the unsigned test zone:
 
 ```no_run
-use nsupdate::{NsUpdateClient, Transport, UpdateMessageBuilder};
+use nsupdate::{NsUpdateClient, Rtype, Transport, UpdateMessageBuilder};
 use std::{error::Error, time::Duration};
 
 #[tokio::main]
@@ -104,7 +101,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         .with_transport(Transport::Tcp)
         .with_timeout(Duration::from_secs(5))?;
     let message = UpdateMessageBuilder::new("unsigned.test")
-        .delete_record("host.unsigned.test", 1)
+        .delete_record("host.unsigned.test", Rtype::A)
         .build()?;
     let response = client.send(&message).await?;
     if !response.is_success() {

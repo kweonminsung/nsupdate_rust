@@ -1,148 +1,64 @@
 mod name;
 mod validation;
 
-use crate::EncodeError;
-pub(crate) use name::encode_domain_name;
-use name::is_in_zone;
-pub(crate) use validation::{append_message, check_message_length, checked_count};
+use crate::{Class, DnsHeader, DnsName, DnsRecord, EncodeError, RData, Rtype, Ttl, ZoneSection};
+use domain::base::RecordHeader;
 
-use std::net::{Ipv4Addr, Ipv6Addr};
+pub use name::parse_name;
+pub(crate) use validation::{check_message_length, checked_count};
 
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct DnsHeader {
-    pub id: u16,
-    pub flags: u16,
-    pub qdcount: u16,
-    pub ancount: u16,
-    pub nscount: u16,
-    pub arcount: u16,
+/// RFC 2136 uses zero-length RDATA for existence tests and whole-RRset deletions.
+/// Empty entries carry a TYPE even when no value of that type is present.
+#[derive(Debug, Clone)]
+pub enum UpdateRecord {
+    Value(DnsRecord),
+    Empty {
+        owner: DnsName,
+        rtype: Rtype,
+        class: Class,
+    },
 }
 
-impl DnsHeader {
-    pub fn to_bytes(&self) -> [u8; 12] {
-        let mut bytes = [0u8; 12];
-        bytes[0..2].copy_from_slice(&self.id.to_be_bytes());
-        bytes[2..4].copy_from_slice(&self.flags.to_be_bytes());
-        bytes[4..6].copy_from_slice(&self.qdcount.to_be_bytes());
-        bytes[6..8].copy_from_slice(&self.ancount.to_be_bytes());
-        bytes[8..10].copy_from_slice(&self.nscount.to_be_bytes());
-        bytes[10..12].copy_from_slice(&self.arcount.to_be_bytes());
-        bytes
+impl UpdateRecord {
+    pub fn owner(&self) -> &DnsName {
+        match self {
+            Self::Value(rr) => rr.owner(),
+            Self::Empty { owner, .. } => owner,
+        }
     }
-}
 
-#[derive(Debug)]
-pub struct DnsRecord {
-    pub name: String,
-    pub rtype: u16,
-    pub rclass: u16,
-    pub ttl: u32,
-    pub rdata: RData,
-}
+    pub fn rtype(&self) -> Rtype {
+        match self {
+            Self::Value(rr) => rr.rtype(),
+            Self::Empty { rtype, .. } => *rtype,
+        }
+    }
 
-#[derive(Debug)]
-pub enum RData {
-    A(Ipv4Addr),
-    AAAA(Ipv6Addr),
-    CNAME(String),
-    MX {
-        preference: u16,
-        exchange: String,
-    },
-    NS(String),
-    PTR(String),
-    SOA {
-        mname: String,
-        rname: String,
-        serial: u32,
-        refresh: u32,
-        retry: u32,
-        expire: u32,
-        minimum: u32,
-    },
-    SRV {
-        priority: u16,
-        weight: u16,
-        port: u16,
-        target: String,
-    },
-    /// A single UTF-8 character-string, at most 255 bytes (not characters).
-    TXT(String),
-    /// Empty RDATA for deletions and prerequisites.
-    Empty,
-}
+    pub fn class(&self) -> Class {
+        match self {
+            Self::Value(rr) => rr.class(),
+            Self::Empty { class, .. } => *class,
+        }
+    }
 
-impl DnsRecord {
-    pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        self.validate_data()?;
-        let mut bytes = encode_domain_name(&self.name)?;
-        bytes.extend_from_slice(&self.rtype.to_be_bytes());
-        bytes.extend_from_slice(&self.rclass.to_be_bytes());
-        bytes.extend_from_slice(&self.ttl.to_be_bytes());
+    pub fn ttl(&self) -> Ttl {
+        match self {
+            Self::Value(rr) => rr.ttl(),
+            Self::Empty { .. } => Ttl::ZERO,
+        }
+    }
 
-        let rdata_bytes = match &self.rdata {
-            RData::A(addr) => addr.octets().to_vec(),
-            RData::AAAA(addr) => addr.octets().to_vec(),
-            RData::CNAME(name) | RData::NS(name) | RData::PTR(name) => encode_domain_name(name)?,
-            RData::MX {
-                preference,
-                exchange,
-            } => {
-                let mut data = Vec::new();
-                data.extend_from_slice(&preference.to_be_bytes());
-                data.extend_from_slice(&encode_domain_name(exchange)?);
-                data
-            }
-            RData::SOA {
-                mname,
-                rname,
-                serial,
-                refresh,
-                retry,
-                expire,
-                minimum,
-            } => {
-                let mut data = Vec::new();
-                data.extend_from_slice(&encode_domain_name(mname)?);
-                data.extend_from_slice(&encode_domain_name(rname)?);
-                data.extend_from_slice(&serial.to_be_bytes());
-                data.extend_from_slice(&refresh.to_be_bytes());
-                data.extend_from_slice(&retry.to_be_bytes());
-                data.extend_from_slice(&expire.to_be_bytes());
-                data.extend_from_slice(&minimum.to_be_bytes());
-                data
-            }
-            RData::SRV {
-                priority,
-                weight,
-                port,
-                target,
-            } => {
-                let mut data = Vec::new();
-                data.extend_from_slice(&priority.to_be_bytes());
-                data.extend_from_slice(&weight.to_be_bytes());
-                data.extend_from_slice(&port.to_be_bytes());
-                data.extend_from_slice(&encode_domain_name(target)?);
-                data
-            }
-            RData::TXT(txt) => {
-                let mut data = Vec::new();
-                let length = u8::try_from(txt.len()).map_err(|_| EncodeError::LengthExceeded {
-                    field: "TXT string",
-                    length: txt.len(),
-                    max: 255,
-                })?;
-                data.push(length);
-                data.extend_from_slice(txt.as_bytes());
-                data
-            }
-            RData::Empty => Vec::new(),
-        };
-
-        let length = checked_count("RDATA", rdata_bytes.len())?;
-        bytes.extend_from_slice(&length.to_be_bytes());
-        bytes.extend_from_slice(&rdata_bytes);
-        Ok(bytes)
+    fn compose(&self, bytes: &mut Vec<u8>) {
+        match self {
+            Self::Value(rr) => rr.compose(bytes).unwrap(),
+            Self::Empty {
+                owner,
+                rtype,
+                class,
+            } => RecordHeader::new(owner, *rtype, *class, Ttl::ZERO, 0)
+                .compose(bytes)
+                .unwrap(),
+        }
     }
 }
 
@@ -167,7 +83,7 @@ impl UpdateResponse {
     }
 
     pub fn is_success(&self) -> bool {
-        self.rcode == 0 && self.header.flags & 0x0200 == 0
+        self.rcode == 0 && !self.header.header().tc()
     }
 }
 
@@ -175,67 +91,39 @@ impl UpdateResponse {
 pub struct DnsUpdateMessage {
     pub header: DnsHeader,
     pub zone: ZoneSection,
-    pub prerequisites: Vec<DnsRecord>,
-    pub updates: Vec<DnsRecord>,
+    pub prerequisites: Vec<UpdateRecord>,
+    pub updates: Vec<UpdateRecord>,
     pub additional: Vec<DnsRecord>,
 }
 
 impl DnsUpdateMessage {
-    /// Validate and serialize an unsigned IN-class UPDATE.
+    /// Validate all public fields again before composing the unsigned request.
     pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
         self.validate_header()?;
-        let zone_name = encode_domain_name(&self.zone.zname)?;
-        let mut bytes = self.header.to_bytes().to_vec();
-        append_message(&mut bytes, &self.zone.to_bytes()?)?;
+        let mut bytes = self.header.as_slice().to_vec();
+        self.zone.compose(&mut bytes).unwrap();
         for record in &self.prerequisites {
-            self.validate_owner(record, &zone_name)?;
+            record.validate_owner(self.zone.qname())?;
             record.validate_prerequisite()?;
-            append_message(&mut bytes, &record.to_bytes()?)?;
+            record.compose(&mut bytes);
+            check_message_length(bytes.len())?;
         }
         for record in &self.updates {
-            self.validate_owner(record, &zone_name)?;
+            record.validate_owner(self.zone.qname())?;
             record.validate_update()?;
-            append_message(&mut bytes, &record.to_bytes()?)?;
+            record.compose(&mut bytes);
+            check_message_length(bytes.len())?;
         }
         for record in &self.additional {
-            if record.rclass != 1 || record.rdata.record_type().is_none() {
+            if record.class() != Class::IN {
                 return Err(EncodeError::InvalidRecord(
-                    "Additional data must contain IN records with RDATA; the client owns TSIG"
-                        .into(),
+                    "Additional records require class IN".into(),
                 ));
             }
-            append_message(&mut bytes, &record.to_bytes()?)?;
+            validation::validate_value(record)?;
+            record.compose(&mut bytes).unwrap();
+            check_message_length(bytes.len())?;
         }
-        Ok(bytes)
-    }
-
-    fn validate_owner(&self, record: &DnsRecord, zone: &[u8]) -> Result<(), EncodeError> {
-        if !is_in_zone(&encode_domain_name(&record.name)?, zone) {
-            return Err(EncodeError::InvalidRecord(
-                "Record owner is outside the update zone".into(),
-            ));
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug)]
-pub struct ZoneSection {
-    pub zname: String,
-    pub zclass: u16,
-    pub ztype: u16,
-}
-
-impl ZoneSection {
-    pub fn to_bytes(&self) -> Result<Vec<u8>, EncodeError> {
-        if self.ztype != 6 || self.zclass != 1 {
-            return Err(EncodeError::InvalidMessage(
-                "Zone must have type SOA and class IN".into(),
-            ));
-        }
-        let mut bytes = encode_domain_name(&self.zname)?;
-        bytes.extend_from_slice(&self.ztype.to_be_bytes());
-        bytes.extend_from_slice(&self.zclass.to_be_bytes());
         Ok(bytes)
     }
 }

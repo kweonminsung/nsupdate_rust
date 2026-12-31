@@ -1,56 +1,48 @@
 mod reader;
 
 use crate::{AuthError, DnsHeader, NsUpdateError, ParseError, UpdateResponse, ZoneSection};
-use reader::{Reader, display_name};
+use crate::{Class, DnsName, Rtype, Ttl};
+use domain::base::iana::Opcode;
+use domain::base::{Name, name::ParsedName};
+use domain::dep::octseq::parse::{Parser, ShortInput};
+use domain::rdata::Tsig;
+use reader::read_name;
 
-impl DnsHeader {
-    pub fn from_bytes(bytes: &[u8]) -> Result<Self, ParseError> {
-        let mut reader = Reader::new(bytes, 0, bytes.len());
-        Ok(Self {
-            id: reader.u16()?,
-            flags: reader.u16()?,
-            qdcount: reader.u16()?,
-            ancount: reader.u16()?,
-            nscount: reader.u16()?,
-            arcount: reader.u16()?,
-        })
+impl From<ShortInput> for ParseError {
+    fn from(_: ShortInput) -> Self {
+        Self::Incomplete
     }
 }
 
-pub(crate) struct Tsig<'a> {
+/// Read the first twelve bytes of a DNS message.
+pub fn parse_header(bytes: &[u8]) -> Result<DnsHeader, ParseError> {
+    DnsHeader::parse(&mut Parser::from_ref(&bytes)).map_err(|_| ParseError::Incomplete)
+}
+
+pub(crate) struct ResponseTsig<'a> {
     pub start: usize,
-    pub key_name: Vec<u8>,
-    pub algorithm: Vec<u8>,
-    pub time_signed: u64,
-    pub fudge: u16,
-    pub mac: &'a [u8],
-    pub original_id: u16,
-    pub error: u16,
-    pub other: &'a [u8],
+    pub key_name: DnsName,
+    pub data: Tsig<&'a [u8], ParsedName<&'a [u8]>>,
 }
 
 pub(crate) struct ParsedResponse<'a> {
     pub response: UpdateResponse,
-    pub zone_name: Option<Vec<u8>>,
-    pub tsig: Option<Tsig<'a>>,
+    pub tsig: Option<ResponseTsig<'a>>,
 }
 
 impl ParsedResponse<'_> {
-    pub(crate) fn validate_request(&self, id: u16, zone_name: &[u8]) -> Result<(), AuthError> {
+    pub(crate) fn validate_request(&self, id: u16, zone_name: &DnsName) -> Result<(), AuthError> {
         let response = &self.response;
-        if response.header.id != id {
+        if response.header.header().id() != id {
             return Err(AuthError::ResponseMismatch("message ID"));
         }
-        if response.header.flags & 0xf800 != 0xa800 {
+        if !response.header.header().qr() || response.header.header().opcode() != Opcode::UPDATE {
             return Err(AuthError::ResponseMismatch("expected an UPDATE response"));
         }
         if let Some(zone) = &response.zone
-            && (zone.ztype != 6
-                || zone.zclass != 1
-                || !self
-                    .zone_name
-                    .as_ref()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(zone_name)))
+            && (zone.qtype() != Rtype::SOA
+                || zone.qclass() != Class::IN
+                || zone.qname() != zone_name)
         {
             return Err(AuthError::ResponseMismatch("zone"));
         }
@@ -61,14 +53,14 @@ impl ParsedResponse<'_> {
 pub(crate) fn decode_unsigned_response(
     bytes: &[u8],
     id: u16,
-    zone: &[u8],
+    zone: &DnsName,
 ) -> Result<UpdateResponse, NsUpdateError> {
     let parsed = decode(bytes)?;
     parsed.validate_request(id, zone)?;
     if parsed.tsig.is_some() {
         return Err(AuthError::UnexpectedTsig.into());
     }
-    if parsed.response.header.flags & 0x0200 != 0 {
+    if parsed.response.header.header().tc() {
         return Err(NsUpdateError::TruncatedResponse);
     }
     Ok(parsed.response)
@@ -79,90 +71,88 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<ParsedResponse<'_>, ParseError> {
     if bytes.len() > 65535 {
         return Err(ParseError::InvalidMessage("Packet exceeds 65535 bytes"));
     }
-    let header = DnsHeader::from_bytes(bytes)?;
-    if header.qdcount > 1 {
+    let header = parse_header(bytes)?;
+    let mut reader = Parser::from_ref(bytes);
+    reader.advance(header.as_slice().len())?;
+    if header.counts().qdcount() > 1 {
         return Err(ParseError::InvalidMessage("UPDATE has at most one zone"));
     }
-    let mut reader = Reader::new(bytes, 12, bytes.len());
-    let (zone, zone_name) = if header.qdcount == 1 {
-        let name = reader.name(true)?;
-        let zone = ZoneSection {
-            zname: display_name(&name),
-            ztype: reader.u16()?,
-            zclass: reader.u16()?,
-        };
-        (Some(zone), Some(name))
+    let zone = if header.counts().qdcount() == 1 {
+        Some(ZoneSection::new(
+            read_name(&mut reader)?,
+            Rtype::from_int(reader.parse_u16_be()?),
+            Class::from_int(reader.parse_u16_be()?),
+        ))
     } else {
-        (None, None)
+        None
     };
     let mut tsig = None;
     let mut extended_rcode = None;
-    for (section, count) in [header.ancount, header.nscount, header.arcount]
-        .into_iter()
-        .enumerate()
+    for (section, count) in [
+        header.counts().ancount(),
+        header.counts().nscount(),
+        header.counts().arcount(),
+    ]
+    .into_iter()
+    .enumerate()
     {
         for index in 0..count {
-            let start = reader.position();
-            let name = reader.name(true)?;
-            let rtype = reader.u16()?;
-            let class = reader.u16()?;
-            let ttl = reader.u32()?;
-            let length = usize::from(reader.u16()?);
-            let data_start = reader.position();
-            reader.take(length)?;
-            let mut data = Reader::new(bytes, data_start, reader.position());
-            if rtype == 250 {
+            let start = reader.pos();
+            let name = read_name(&mut reader)?;
+            let rtype = Rtype::from_int(reader.parse_u16_be()?);
+            let class = Class::from_int(reader.parse_u16_be()?);
+            let ttl = Ttl::from_secs(reader.parse_u32_be()?);
+            let length = usize::from(reader.parse_u16_be()?);
+            let mut data = reader.parse_parser(length)?;
+            if rtype == Rtype::TSIG {
                 if section != 2 || index + 1 != count || tsig.is_some() {
                     return Err(ParseError::InvalidMessage(
                         "TSIG must be unique and last in Additional",
                     ));
                 }
-                if class != 255 || ttl != 0 {
+                if class != Class::ANY || !ttl.is_zero() {
                     return Err(ParseError::InvalidMessage(
                         "TSIG requires class ANY and TTL zero",
                     ));
                 }
-                let algorithm = data.name(false)?;
-                let time_signed = data.u48()?;
-                let fudge = data.u16()?;
-                let mac_length = usize::from(data.u16()?);
-                let mac = data.take(mac_length)?;
-                let original_id = data.u16()?;
-                let error = data.u16()?;
-                let other_length = usize::from(data.u16()?);
-                let other = data.take(other_length)?;
-                data.finish()?;
-                if (error == 18 && other.len() != 6) || (error != 18 && !other.is_empty()) {
+                // The general DNS name parser permits compression. TSIG's Algorithm
+                // Name is always an uncompressed absolute name.
+                Name::parse(&mut data.clone()).map_err(|_| ParseError::InvalidDomainName)?;
+                let fields = Tsig::parse(&mut data)
+                    .map_err(|_| ParseError::InvalidMessage("Invalid TSIG fields"))?;
+                if data.remaining() != 0 {
+                    return Err(ParseError::InvalidMessage("Trailing TSIG bytes"));
+                }
+                let other_len = if fields.error().to_int() == 18 { 6 } else { 0 };
+                if fields.other().len() != other_len {
                     return Err(ParseError::InvalidMessage("Invalid TSIG Other Data length"));
                 }
-                tsig = Some(Tsig {
+                tsig = Some(ResponseTsig {
                     start,
                     key_name: name,
-                    algorithm,
-                    time_signed,
-                    fudge,
-                    mac,
-                    original_id,
-                    error,
-                    other,
+                    data: fields,
                 });
-            } else if rtype == 41 {
-                if section != 2 || name != [0] || extended_rcode.is_some() {
+            } else if rtype == Rtype::OPT {
+                if section != 2 || !name.is_root() || extended_rcode.is_some() {
                     return Err(ParseError::InvalidMessage(
                         "Invalid or duplicate OPT record",
                     ));
                 }
-                extended_rcode = Some((ttl >> 24) as u16);
-                while data.position() < reader.position() {
-                    data.u16()?; // option code
-                    let option_length = usize::from(data.u16()?);
-                    data.take(option_length)?;
+                extended_rcode = Some((ttl.as_secs() >> 24) as u16);
+                while data.remaining() != 0 {
+                    data.parse_u16_be()?; // option code
+                    let option_length = usize::from(data.parse_u16_be()?);
+                    data.parse_octets(option_length)?;
                 }
             }
         }
     }
-    reader.finish()?;
-    let rcode = (extended_rcode.unwrap_or(0) << 4) | (header.flags & 15);
+    if reader.remaining() != 0 {
+        return Err(ParseError::InvalidMessage(
+            "Trailing bytes after declared fields",
+        ));
+    }
+    let rcode = (extended_rcode.unwrap_or(0) << 4) | u16::from(header.header().rcode().to_int());
     Ok(ParsedResponse {
         response: UpdateResponse {
             header,
@@ -170,7 +160,6 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<ParsedResponse<'_>, ParseError> {
             rcode,
             authenticated: false,
         },
-        zone_name,
         tsig,
     })
 }

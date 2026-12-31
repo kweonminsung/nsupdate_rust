@@ -4,7 +4,7 @@ use super::*;
 fn test_rejects_truncated_headers() {
     for len in 0..12 {
         assert!(matches!(
-            DnsHeader::from_bytes(&[0; 12][..len]),
+            parse_header(&[0; 12][..len]),
             Err(ParseError::Incomplete)
         ));
     }
@@ -13,18 +13,10 @@ fn test_rejects_truncated_headers() {
 #[test]
 fn test_parses_update_response_header_fields() {
     let packet = [0x12, 0x34, 0xa8, 0x05, 0, 1, 0, 2, 0, 3, 0, 4];
-    let header = DnsHeader::from_bytes(&packet).unwrap();
-    assert_eq!(
-        header,
-        DnsHeader {
-            id: 0x1234,
-            flags: 0xa805,
-            qdcount: 1,
-            ancount: 2,
-            nscount: 3,
-            arcount: 4,
-        }
-    );
+    let header = parse_header(&packet).unwrap();
+    assert_eq!(header.as_slice(), packet);
+    assert_eq!(header.header().id(), 0x1234);
+    assert_eq!(header.counts().arcount(), 4);
 }
 
 fn response_fixture() -> Vec<u8> {
@@ -102,7 +94,11 @@ fn test_rejects_dns_name_cycles_forward_pointers_and_invalid_label_types() {
 
 #[test]
 fn test_name_expansion_and_pointer_chains_are_bounded_without_recursion() {
-    use super::reader::Reader;
+    fn read_at(bytes: &[u8], start: usize, end: usize) -> Result<crate::DnsName, ParseError> {
+        let mut parser = Parser::from_ref(&bytes[..end]);
+        parser.advance(start)?;
+        read_name(&mut parser)
+    }
     let mut expanded = vec![0; 12];
     for _ in 0..4 {
         expanded.push(63);
@@ -111,7 +107,7 @@ fn test_name_expansion_and_pointer_chains_are_bounded_without_recursion() {
     expanded.push(0);
     let length = expanded.len();
     assert!(matches!(
-        Reader::new(&expanded, 12, length).name(true),
+        read_at(&expanded, 12, length),
         Err(ParseError::InvalidDomainName)
     ));
 
@@ -122,13 +118,9 @@ fn test_name_expansion_and_pointer_chains_are_bounded_without_recursion() {
         chain.extend_from_slice(&(0xc000u16 | target as u16).to_be_bytes());
         target = position;
     }
-    assert!(
-        Reader::new(&chain, target - 2, chain.len())
-            .name(true)
-            .is_ok()
-    );
+    assert!(read_at(&chain, target - 2, chain.len()).is_ok());
     assert!(matches!(
-        Reader::new(&chain, target, chain.len()).name(true),
+        read_at(&chain, target, chain.len()),
         Err(ParseError::InvalidDomainName)
     ));
 }

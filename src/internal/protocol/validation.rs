@@ -1,4 +1,4 @@
-use super::{DnsRecord, DnsUpdateMessage, RData};
+use super::{Class, DnsName, DnsRecord, DnsUpdateMessage, RData, Rtype, UpdateRecord};
 use crate::EncodeError;
 
 pub(crate) fn checked_count(field: &'static str, length: usize) -> Result<u16, EncodeError> {
@@ -13,74 +13,68 @@ pub(crate) fn check_message_length(length: usize) -> Result<(), EncodeError> {
     checked_count("DNS message", length).map(|_| ())
 }
 
-pub(crate) fn append_message(bytes: &mut Vec<u8>, data: &[u8]) -> Result<(), EncodeError> {
-    check_message_length(bytes.len() + data.len())?;
-    bytes.extend_from_slice(data);
+fn validate_type(rtype: Rtype) -> Result<(), EncodeError> {
+    if rtype == Rtype::OPT || matches!(rtype.to_int(), 0 | 128..=254 | 65535) {
+        return Err(invalid("Reserved and meta types cannot be used in UPDATE"));
+    }
     Ok(())
 }
 
-impl RData {
-    pub(crate) fn record_type(&self) -> Option<u16> {
-        Some(match self {
-            Self::A(_) => 1,
-            Self::NS(_) => 2,
-            Self::CNAME(_) => 5,
-            Self::SOA { .. } => 6,
-            Self::PTR(_) => 12,
-            Self::MX { .. } => 15,
-            Self::TXT(_) => 16,
-            Self::AAAA(_) => 28,
-            Self::SRV { .. } => 33,
-            Self::Empty => return None,
-        })
+pub(super) fn validate_value(record: &DnsRecord) -> Result<(), EncodeError> {
+    validate_type(record.rtype())?;
+    if record.rtype() == Rtype::ANY {
+        return Err(invalid("ANY cannot carry a record value"));
     }
+    if record.ttl().as_secs() > i32::MAX as u32 {
+        return Err(invalid("TTL must be in 0..=2147483647"));
+    }
+    if matches!(record.data(), RData::Txt(data) if data.iter().next().is_none()) {
+        return Err(invalid("TXT requires at least one character-string"));
+    }
+    // Opaque bytes could bypass validation of known types such as SOA.
+    if matches!(record.data(), RData::Unknown(_)) {
+        return Err(invalid("Use typed zone data for record values"));
+    }
+    Ok(())
 }
 
-impl DnsRecord {
-    pub(super) fn validate_data(&self) -> Result<(), EncodeError> {
-        // RFC 6895 3.1 reserves 128..=255 for query/meta types. ANY (255)
-        // remains valid for name prerequisites and deleting all RRsets.
-        if matches!(self.rtype, 0 | 41 | 128..=254 | 65535) {
-            return Err(invalid(
-                "Reserved and query/meta types cannot be used as record data",
-            ));
+impl UpdateRecord {
+    pub(super) fn validate_owner(&self, zone: &DnsName) -> Result<(), EncodeError> {
+        if !self.owner().ends_with(zone) {
+            return Err(invalid("Record owner is outside the update zone"));
         }
-        if self.ttl > i32::MAX as u32 {
-            return Err(invalid("TTL must be in 0..=2147483647"));
-        }
-        match self.rdata.record_type() {
-            Some(rtype) if rtype != self.rtype => Err(invalid("TYPE does not match RDATA")),
-            None if !matches!(self.rclass, 254 | 255) || self.ttl != 0 => Err(invalid(
-                "Empty RDATA requires class ANY or NONE and TTL zero",
-            )),
-            _ => Ok(()),
-        }
+        validate_type(self.rtype())
     }
 
     pub(super) fn validate_prerequisite(&self) -> Result<(), EncodeError> {
-        if self.ttl != 0 {
-            return Err(invalid("Prerequisite TTL must be zero"));
-        }
-        match self.rclass {
-            1 if self.rdata.record_type().is_some() => Ok(()),
-            254 | 255 if matches!(self.rdata, RData::Empty) => Ok(()),
+        match self {
+            Self::Value(rr) if rr.class() == Class::IN && rr.ttl().is_zero() => validate_value(rr),
+            Self::Empty {
+                class: Class::ANY | Class::NONE,
+                ..
+            } => Ok(()),
             _ => Err(invalid(
-                "Prerequisites require IN with RDATA, or ANY/NONE with empty RDATA",
+                "Prerequisites require TTL zero and IN values or empty ANY/NONE records",
             )),
         }
     }
 
     pub(super) fn validate_update(&self) -> Result<(), EncodeError> {
-        // RFC 2136 4.2: SOA updates require a nonzero serial.
-        if self.rclass == 1 && matches!(self.rdata, RData::SOA { serial: 0, .. }) {
-            return Err(invalid("SOA updates require a nonzero serial"));
-        }
-        match self.rclass {
-            1 if self.rdata.record_type().is_some() => Ok(()),
-            255 if self.ttl == 0 && matches!(self.rdata, RData::Empty) => Ok(()),
-            254 if self.ttl == 0 && self.rdata.record_type().is_some() => Ok(()),
+        match self {
+            Self::Value(rr) if rr.class() == Class::IN => {
+                if matches!(rr.data(), RData::Soa(soa) if soa.serial().into_int() == 0) {
+                    return Err(invalid("SOA updates require a nonzero serial"));
+                }
+                validate_value(rr)
+            }
+            Self::Value(rr) if rr.class() == Class::NONE && rr.ttl().is_zero() => {
+                validate_value(rr)
+            }
+            Self::Empty {
+                class: Class::ANY, ..
+            } => Ok(()),
             _ => Err(invalid(
-                "Updates require IN additions, ANY empty deletions, or NONE value deletions with TTL zero",
+                "Expected IN additions, ANY deletions or NONE value deletions with TTL zero",
             )),
         }
     }
@@ -88,15 +82,25 @@ impl DnsRecord {
 
 impl DnsUpdateMessage {
     pub(super) fn validate_header(&self) -> Result<(), EncodeError> {
-        if self.header.flags != 0x2800 {
+        if self.zone.qtype() != Rtype::SOA || self.zone.qclass() != Class::IN {
+            return Err(EncodeError::InvalidMessage(
+                "Zone must have type SOA and class IN".into(),
+            ));
+        }
+        let mut expected = domain::base::Header::new();
+        expected.set_opcode(domain::base::iana::Opcode::UPDATE);
+        expected.set_id(self.header.header().id());
+        if self.header.header() != &expected {
             return Err(EncodeError::InvalidMessage(
                 "Expected an UPDATE request with zero reserved flags and RCODE".into(),
             ));
         }
-        if self.header.qdcount != 1
-            || self.header.ancount != checked_count("Prerequisite count", self.prerequisites.len())?
-            || self.header.nscount != checked_count("Update count", self.updates.len())?
-            || self.header.arcount != checked_count("Additional count", self.additional.len())?
+        if self.header.counts().qdcount() != 1
+            || self.header.counts().ancount()
+                != checked_count("Prerequisite count", self.prerequisites.len())?
+            || self.header.counts().nscount() != checked_count("Update count", self.updates.len())?
+            || self.header.counts().arcount()
+                != checked_count("Additional count", self.additional.len())?
         {
             return Err(EncodeError::InvalidMessage(
                 "Header counts do not match the message sections".into(),

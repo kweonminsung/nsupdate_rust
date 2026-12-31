@@ -1,6 +1,8 @@
 //! Requires the isolated BIND fixture described in README.md.
+use nsupdate::rdata::Txt;
 use nsupdate::{
-    AuthError, NsUpdateClient, NsUpdateError, RData, Transport, TsigKey, UpdateMessageBuilder,
+    AuthError, NsUpdateClient, NsUpdateError, RData, Rtype, Transport, TsigKey,
+    UpdateMessageBuilder,
 };
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::Duration;
@@ -15,7 +17,7 @@ fn client(algorithm: &str, transport: Transport) -> NsUpdateClient {
         .expect("set NSUPDATE_TEST_SERVER to the isolated BIND fixture");
     NsUpdateClient::new(
         &address,
-        Some(TsigKey::new(algorithm, &format!("TEST-{algorithm}."), "dGVzdA==").unwrap()),
+        Some(TsigKey::new(algorithm, format!("TEST-{algorithm}."), "dGVzdA==").unwrap()),
     )
     .with_transport(transport)
     .with_timeout(Some(Duration::from_secs(5)))
@@ -66,8 +68,8 @@ async fn test_add_and_delete_with_all_tsig_algorithms() {
             let client = client(algorithm, transport);
             let name = format!("auth-{algorithm}-{transport:?}.example.test");
             let add = UpdateMessageBuilder::new("example.test")
-                .delete_record(&name, 1)
-                .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123)))
+                .delete_record(&name, Rtype::A)
+                .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123).into()))
                 .build()
                 .unwrap();
             let result = timeout(Duration::from_secs(5), client.send(&add))
@@ -79,8 +81,8 @@ async fn test_add_and_delete_with_all_tsig_algorithms() {
             assert_eq!(query_a(&name).await, (1, true));
             // Leave a TXT at the owner so the post-delete query is NOERROR/NODATA.
             let delete = UpdateMessageBuilder::new("example.test")
-                .add_record(&name, 300, RData::TXT("marker".into()))
-                .delete_record(&name, 1)
+                .add_record(&name, 300, Txt::build_from_slice(b"marker").unwrap())
+                .delete_record(&name, Rtype::A)
                 .build()
                 .unwrap();
             assert!(
@@ -92,7 +94,7 @@ async fn test_add_and_delete_with_all_tsig_algorithms() {
             );
             assert_eq!(query_a(&name).await, (0, false));
             let cleanup = UpdateMessageBuilder::new("example.test")
-                .delete_record(&name, 255)
+                .delete_record(&name, Rtype::ANY)
                 .build()
                 .unwrap();
             assert!(
@@ -111,7 +113,7 @@ async fn test_add_and_delete_with_all_tsig_algorithms() {
 async fn test_authenticated_refusal_and_wrong_secret() {
     for transport in [Transport::Udp, Transport::Tcp] {
         let update = UpdateMessageBuilder::new("refused.test")
-            .delete_record("host.refused.test", 1)
+            .delete_record("host.refused.test", Rtype::A)
             .build()
             .unwrap();
         let result = timeout(
@@ -158,8 +160,8 @@ async fn test_unsigned_add_delete_and_refusal() {
             .unwrap();
         let name = "host.unsigned.test";
         let add = UpdateMessageBuilder::new("unsigned.test")
-            .delete_record(name, 1)
-            .add_record(name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123)))
+            .delete_record(name, Rtype::A)
+            .add_record(name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123).into()))
             .build()
             .unwrap();
         let result = client.send(&add).await.unwrap();
@@ -168,8 +170,8 @@ async fn test_unsigned_add_delete_and_refusal() {
         assert_eq!(query_a(name).await, (1, true));
 
         let delete = UpdateMessageBuilder::new("unsigned.test")
-            .add_record(name, 300, RData::TXT("marker".into()))
-            .delete_record(name, 1)
+            .add_record(name, 300, Txt::build_from_slice(b"marker").unwrap())
+            .delete_record(name, Rtype::A)
             .build()
             .unwrap();
         let result = client.send(&delete).await.unwrap();
@@ -177,13 +179,13 @@ async fn test_unsigned_add_delete_and_refusal() {
         assert!(!result.is_authenticated());
         assert_eq!(query_a(name).await, (0, false));
         let cleanup = UpdateMessageBuilder::new("unsigned.test")
-            .delete_record(name, 255)
+            .delete_record(name, Rtype::ANY)
             .build()
             .unwrap();
         assert!(client.send(&cleanup).await.unwrap().is_success());
 
         let denied = UpdateMessageBuilder::new("example.test")
-            .delete_record("unsigned.example.test", 1)
+            .delete_record("unsigned.example.test", Rtype::A)
             .build()
             .unwrap();
         let result = client.send(&denied).await.unwrap();
@@ -212,10 +214,10 @@ async fn test_auto_sends_large_updates_over_tcp() {
                 .unwrap()
         };
         let mut add = UpdateMessageBuilder::new(zone)
-            .delete_record(&name, 255)
-            .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123)));
-        for value in ['x', 'y', 'z'] {
-            add = add.add_record(&name, 300, RData::TXT(value.to_string().repeat(255)));
+            .delete_record(&name, Rtype::ANY)
+            .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123).into()));
+        for value in [b'x', b'y', b'z'] {
+            add = add.add_record(&name, 300, Txt::build_from_slice(&[value; 255]).unwrap());
         }
         let add = add.build().unwrap();
         assert!(add.to_bytes().unwrap().len() > 512);
@@ -224,7 +226,7 @@ async fn test_auto_sends_large_updates_over_tcp() {
         assert_eq!(response.is_authenticated(), signed);
         assert_eq!(query_a(&name).await, (1, true));
         let cleanup = UpdateMessageBuilder::new(zone)
-            .delete_record(&name, 255)
+            .delete_record(&name, Rtype::ANY)
             .build()
             .unwrap();
         assert!(client.send(&cleanup).await.unwrap().is_success());

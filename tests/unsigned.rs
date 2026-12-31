@@ -1,4 +1,6 @@
-use nsupdate::{NsUpdateClient, NsUpdateError, Transport, UpdateMessageBuilder, UpdateResponse};
+use nsupdate::{
+    NsUpdateClient, NsUpdateError, Rtype, Transport, UpdateMessageBuilder, UpdateResponse,
+};
 use std::io::ErrorKind;
 use std::time::Duration;
 use tokio::net::UdpSocket;
@@ -14,10 +16,10 @@ async fn exchange(
         .with_timeout(Duration::from_millis(100))
         .unwrap();
     let mut request = UpdateMessageBuilder::new("example.test")
-        .delete_record("host.example.test", 1)
+        .delete_record("host.example.test", Rtype::A)
         .build()
         .unwrap();
-    request.header.id = 0x1234;
+    request.header.header_mut().set_id(0x1234);
     let respond = async {
         let mut bytes = [0; 4096];
         let (length, peer) = socket.recv_from(&mut bytes).await.unwrap();

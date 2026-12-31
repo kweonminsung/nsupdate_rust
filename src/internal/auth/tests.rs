@@ -24,19 +24,26 @@ fn request(algorithm: &TsigAlg) -> EncodedRequest {
         .add_record(
             "host.example.test",
             300,
-            RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
         )
         .build()
         .unwrap();
-    message.header.id = 0x1234;
-    encode_at(&message, "test-key.", algorithm, b"test", TIME).unwrap()
+    message.header.header_mut().set_id(0x1234);
+    encode_at(
+        &message,
+        &crate::parse_name("test-key.").unwrap(),
+        algorithm,
+        b"test",
+        TIME,
+    )
+    .unwrap()
 }
 
 fn verify(bytes: &[u8]) -> Result<UpdateResponse, NsUpdateError> {
     verify_response(
         bytes,
         &request(&TsigAlg::SHA256),
-        "test-key.",
+        &crate::parse_name("test-key.").unwrap(),
         &TsigAlg::SHA256,
         b"test",
         TIME,
@@ -58,7 +65,7 @@ fn test_request_and_response_match_independent_vectors_for_all_algorithms() {
         let response = verify_response(
             &fixture(&format!("{name}-response")),
             &request,
-            "TEST-KEY.",
+            &crate::parse_name("TEST-KEY.").unwrap(),
             &algorithm,
             b"test",
             TIME,
@@ -67,7 +74,10 @@ fn test_request_and_response_match_independent_vectors_for_all_algorithms() {
         assert!(response.is_success());
         assert!(response.is_authenticated());
         assert_eq!(response.rcode(), 0);
-        assert_eq!(response.zone.unwrap().zname, "example.test.");
+        assert_eq!(
+            response.zone.unwrap().qname(),
+            &crate::parse_name("example.test.").unwrap()
+        );
     }
 }
 
@@ -77,13 +87,20 @@ fn test_canonicalizes_request_key_name_after_decoding_escapes() {
         .add_record(
             "host.example.test",
             300,
-            RData::A(Ipv4Addr::new(192, 0, 2, 1)),
+            RData::A(Ipv4Addr::new(192, 0, 2, 1).into()),
         )
         .build()
         .unwrap();
-    message.header.id = 0x1234;
+    message.header.header_mut().set_id(0x1234);
     let escaped = format!("{}084EST-KEY.", char::from(92));
-    let signed = encode_at(&message, &escaped, &TsigAlg::SHA256, b"test", TIME).unwrap();
+    let signed = encode_at(
+        &message,
+        &crate::parse_name(&escaped).unwrap(),
+        &TsigAlg::SHA256,
+        b"test",
+        TIME,
+    )
+    .unwrap();
     assert_eq!(signed.bytes, fixture("sha256-request"));
 }
 
@@ -174,14 +191,21 @@ fn test_binds_response_to_request_mac_id_zone_key_and_algorithm() {
     let mut other = request(&TsigAlg::SHA256);
     other.mac.as_mut().unwrap()[0] ^= 1;
     assert!(matches!(
-        verify_response(&bytes, &other, "test-key.", &TsigAlg::SHA256, b"test", TIME),
+        verify_response(
+            &bytes,
+            &other,
+            &crate::parse_name("test-key.").unwrap(),
+            &TsigAlg::SHA256,
+            b"test",
+            TIME
+        ),
         Err(NsUpdateError::Auth(AuthError::InvalidMac))
     ));
     assert!(matches!(
         verify_response(
             &bytes,
             &request(&TsigAlg::SHA256),
-            "other-key.",
+            &crate::parse_name("other-key.").unwrap(),
             &TsigAlg::SHA256,
             b"test",
             TIME
@@ -192,7 +216,7 @@ fn test_binds_response_to_request_mac_id_zone_key_and_algorithm() {
         verify_response(
             &bytes,
             &request(&TsigAlg::SHA256),
-            "test-key.",
+            &crate::parse_name("test-key.").unwrap(),
             &TsigAlg::SHA512,
             b"test",
             TIME
@@ -203,7 +227,7 @@ fn test_binds_response_to_request_mac_id_zone_key_and_algorithm() {
         verify_response(
             &bytes,
             &request(&TsigAlg::SHA256),
-            "test-key.",
+            &crate::parse_name("test-key.").unwrap(),
             &TsigAlg::SHA256,
             b"wrong",
             TIME
@@ -243,7 +267,7 @@ fn test_time_window_is_inclusive_and_mac_is_checked_before_time() {
             verify_response(
                 &bytes,
                 &request,
-                "test-key.",
+                &crate::parse_name("test-key.").unwrap(),
                 &TsigAlg::SHA256,
                 b"test",
                 now
@@ -256,7 +280,7 @@ fn test_time_window_is_inclusive_and_mac_is_checked_before_time() {
             verify_response(
                 &bytes,
                 &request,
-                "test-key.",
+                &crate::parse_name("test-key.").unwrap(),
                 &TsigAlg::SHA256,
                 b"test",
                 now
@@ -268,7 +292,7 @@ fn test_time_window_is_inclusive_and_mac_is_checked_before_time() {
         verify_response(
             &bytes,
             &request,
-            "test-key.",
+            &crate::parse_name("test-key.").unwrap(),
             &TsigAlg::SHA256,
             b"wrong",
             TIME + 301
@@ -314,12 +338,21 @@ fn test_tsig_time_encoding_rejects_overflow() {
     assert!(
         encode_at(
             &message,
-            "test-key.",
+            &crate::parse_name("test-key.").unwrap(),
             &TsigAlg::SHA256,
             b"test",
             (1 << 48) - 1
         )
         .is_ok()
     );
-    assert!(encode_at(&message, "test-key.", &TsigAlg::SHA256, b"test", 1 << 48).is_err());
+    assert!(
+        encode_at(
+            &message,
+            &crate::parse_name("test-key.").unwrap(),
+            &TsigAlg::SHA256,
+            b"test",
+            1 << 48
+        )
+        .is_err()
+    );
 }

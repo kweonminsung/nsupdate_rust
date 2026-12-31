@@ -1,6 +1,5 @@
-use crate::internal::protocol::encode_domain_name;
 use crate::internal::{constants::TsigAlg, decoder, encoder::EncodedRequest};
-use crate::{AuthError, EncodeError, NsUpdateError, UpdateResponse};
+use crate::{AuthError, DnsName, EncodeError, NsUpdateError, UpdateResponse, parse_name};
 use hmac::{Hmac, KeyInit, Mac};
 use md5::Md5;
 use sha1::Sha1;
@@ -19,26 +18,28 @@ pub(crate) fn unix_time() -> Result<u64, EncodeError> {
     Ok(seconds)
 }
 
-pub(crate) fn canonical_name(name: &str) -> Result<Vec<u8>, EncodeError> {
-    let mut wire = encode_domain_name(name)?;
-    wire.make_ascii_lowercase();
-    Ok(wire)
+pub(crate) fn canonical_name(name: &str) -> Result<DnsName, EncodeError> {
+    let mut name = parse_name(name)?;
+    name.make_canonical();
+    Ok(name)
 }
 
 // TSIG variables exclude MAC Size and Original ID (RFC 8945 4.3.3).
 pub(crate) fn variables(
-    key_name: &[u8],
-    algorithm_name: &[u8],
+    key_name: &DnsName,
+    algorithm_name: &DnsName,
     time: u64,
     fudge: u16,
     error: u16,
     other: &[u8],
 ) -> Vec<u8> {
-    let mut data = key_name.to_ascii_lowercase();
-    data.extend_from_slice(&255u16.to_be_bytes());
+    use domain::base::name::ToName;
+    let mut data = Vec::new();
+    key_name.compose_canonical(&mut data).unwrap();
+    data.extend_from_slice(&crate::Class::ANY.to_int().to_be_bytes());
     data.extend_from_slice(&0u32.to_be_bytes());
-    data.extend_from_slice(&algorithm_name.to_ascii_lowercase());
-    data.extend_from_slice(&time.to_be_bytes()[2..]);
+    algorithm_name.compose_canonical(&mut data).unwrap();
+    data.extend_from_slice(&domain::rdata::tsig::Time48::from_u64(time).into_octets());
     data.extend_from_slice(&fudge.to_be_bytes());
     data.extend_from_slice(&error.to_be_bytes());
     // Parsed Other Data is bounded by its u16 length; outgoing data is empty.
@@ -101,7 +102,7 @@ fn verify_mac(
 pub(crate) fn verify_response(
     bytes: &[u8],
     request: &EncodedRequest,
-    key_name: &str,
+    key_name: &DnsName,
     algorithm: &TsigAlg,
     key: &[u8],
     now: u64,
@@ -110,62 +111,52 @@ pub(crate) fn verify_response(
     parsed.validate_request(request.id, &request.zone)?;
     let tsig = parsed.tsig.ok_or(AuthError::MissingTsig)?;
     let mut response = parsed.response;
-    if tsig.original_id != request.id {
+    let fields = tsig.data;
+    if fields.original_id() != request.id {
         return Err(AuthError::ResponseMismatch("message ID").into());
     }
     let request_mac = request
         .mac
         .as_deref()
         .ok_or(AuthError::ResponseMismatch("request is unsigned"))?;
-    if !tsig
-        .key_name
-        .eq_ignore_ascii_case(&canonical_name(key_name)?)
-    {
+    if tsig.key_name != *key_name {
         return Err(AuthError::KeyMismatch.into());
     }
-    if !tsig
-        .algorithm
-        .eq_ignore_ascii_case(&canonical_name(algorithm.to_name())?)
-    {
+    let algorithm_name = canonical_name(algorithm.to_name())?;
+    if fields.algorithm() != &algorithm_name {
         return Err(AuthError::AlgorithmMismatch.into());
     }
 
-    let mut unsigned = bytes[..tsig.start].to_vec();
-    unsigned[..2].copy_from_slice(&tsig.original_id.to_be_bytes());
-    // TSIG in Additional guarantees arcount > 0.
-    unsigned[10..12].copy_from_slice(&(response.header.arcount - 1).to_be_bytes());
     let mut data = (request_mac.len() as u16).to_be_bytes().to_vec();
     data.extend_from_slice(request_mac);
-    data.extend_from_slice(&unsigned);
+    let offset = data.len();
+    data.extend_from_slice(&bytes[..tsig.start]);
+    let header = crate::DnsHeader::for_message_slice_mut(&mut data[offset..]);
+    header.header_mut().set_id(fields.original_id());
+    // The decoder requires TSIG to be the last Additional record.
+    header.counts_mut().dec_arcount();
+    let error = fields.error().to_int();
     data.extend_from_slice(&variables(
         &tsig.key_name,
-        &tsig.algorithm,
-        tsig.time_signed,
-        tsig.fudge,
-        tsig.error,
-        tsig.other,
+        &algorithm_name,
+        u64::from(fields.time_signed()),
+        fields.fudge(),
+        error,
+        fields.other(),
     ));
-    verify_mac(algorithm, key, &data, tsig.mac)?;
-    if now.abs_diff(tsig.time_signed) > u64::from(tsig.fudge) {
+    verify_mac(algorithm, key, &data, fields.mac_slice())?;
+    if now.abs_diff(u64::from(fields.time_signed())) > u64::from(fields.fudge()) {
         return Err(AuthError::TimeOutsideWindow.into());
     }
-    if tsig.error != 0 {
-        let server_time = if tsig.error == 18 {
-            Some(
-                tsig.other
-                    .iter()
-                    .fold(0u64, |time, byte| (time << 8) | u64::from(*byte)),
-            )
-        } else {
-            None
-        };
+    if error != 0 {
+        let server_time = fields.other_time().map(u64::from);
         return Err(AuthError::ServerError {
-            code: tsig.error,
+            code: error,
             server_time,
         }
         .into());
     }
-    if response.header.flags & 0x0200 != 0 {
+    if response.header.header().tc() {
         return Err(NsUpdateError::TruncatedResponse);
     }
     response.authenticated = true;
