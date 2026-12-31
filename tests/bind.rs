@@ -216,7 +216,7 @@ async fn test_auto_sends_large_updates_over_tcp() {
         let mut add = UpdateMessageBuilder::new(zone)
             .delete_record(&name, Rtype::ANY)
             .add_record(&name, 300, RData::A(Ipv4Addr::new(192, 0, 2, 123).into()));
-        for value in [b'x', b'y', b'z'] {
+        for &value in b"xyz" {
             add = add.add_record(&name, 300, Txt::build_from_slice(&[value; 255]).unwrap());
         }
         let add = add.build().unwrap();
